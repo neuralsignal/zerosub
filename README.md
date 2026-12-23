@@ -26,7 +26,7 @@ Use several Claude, ChatGPT (Codex), Grok, Cursor and Muse subscriptions side by
 
 Requirements:
 
-- Paseo 0.9.1 or later, with plugins enabled (**Settings → Plugins → Enable plugins**).
+- Paseo 0.20.0 or later, with plugins enabled (**Settings → Plugins → Enable plugins**).
 - The `claude` and/or `codex` CLI installed where the daemon runs, the same ones Paseo already uses. For Grok accounts, the `grok` CLI and a Grok provider in Paseo (see [Grok accounts](#grok-accounts)); for Cursor accounts, Linux, `cursor-agent` and a Cursor provider (see [Cursor accounts](#cursor-accounts)).
 
 In the app, open **Settings → Plugins**, paste `npm:@kapybara/zerosub` as the plugin source, and install. Or, on the daemon host:
@@ -50,7 +50,7 @@ Then open **Accounts (ZeroSub)** in the sidebar.
    - **Make default**: new agents, and agents that follow the default, use it. Open Claude agents switch right away, busy ones after their turn.
      - To leave open agents where they are, turn off **Move open agents when the default changes** (in Accounts, or **Settings → Plugins → zerosub → ZeroSub preferences**). Each open agent that follows the default then stays pinned to the account it's using, even after it reopens, unless that account is signed out, disabled or at its limit. New agents, and agents that aren't open at the time, use the new default.
      - A kept agent still switches when its account hits a limit. To move it to the new default, choose **Follow default** from its account button, or type `/account default`.
-   - **The account button in an agent's message box**: moves that one agent. Its tooltip, and on a phone the heading of its menu, start with the provider and the account, for example `Claude account: work`, so a Claude and a ChatGPT account with the same name can't be mistaken for each other. While a move is under way it names both accounts, for example `personal → work`: the agent still runs on the first until its session reopens, and the button's tooltip says when that happens (once it's idle, when its turn ends, once background work it left running stops, or when its session next starts). If the reload doesn't work, the button says why and the agent's timeline notes it.
+   - **The account button in an agent's message box**: moves that one agent. Its menu opens from the button you pressed, in the tab you're looking at. Its tooltip starts with the provider and the account, for example `Claude account: work`, so a Claude and a ChatGPT account with the same name can't be mistaken for each other. While a move is under way it names both accounts, for example `personal → work`: the agent still runs on the first until its session reopens, and the button's tooltip says when that happens (once it's idle, when its turn ends, once background work it left running stops, or when its session next starts). If the reload doesn't work, the button says why and the agent's timeline notes it.
    - With automatic switching on, an account at its limit can't be picked for an agent: the agent would only move straight off it again. Pick another one, or press **… → Mark as available** on the account's card if it has room. An account at the limit of one model's window (such as **Weekly · Fable**) is refused only for agents on that model, with a message saying so; agents on other models can pick it.
    - **`/account work`** in the message box, or `/account default` to follow the default again.
    - **⌘K → "Make … the default"**.

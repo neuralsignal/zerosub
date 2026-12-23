@@ -1,7 +1,8 @@
-import type { PluginButtonContentProps, PluginHostProps } from "@getpaseo/plugin/client";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { useEffect, useRef, useState, type ComponentType } from "react";
 import { Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import type { MenuProps } from "./account-menu";
 
 /**
  * Paseo 0.16's composer pill, as drawn in the app (`composerPillStyles` and the plugin
@@ -25,12 +26,11 @@ const FIXED = "fixed" as unknown as "absolute";
 
 export interface AccountPillButtonProps {
   host: PluginHostProps;
-  agentId: string;
   /** The account button's tooltip, shown on hover and read out for the control. */
   title: string;
   icon: string;
   label: string;
-  Menu: ComponentType<PluginButtonContentProps>;
+  Menu: ComponentType<MenuProps>;
 }
 
 interface Anchor {
@@ -39,7 +39,7 @@ interface Anchor {
   width: number;
 }
 
-export function AccountPillButton({ host, agentId, title, icon, label, Menu }: AccountPillButtonProps) {
+export function AccountPillButton({ host, title, icon, label, Menu }: AccountPillButtonProps) {
   const trigger = useRef<View>(null);
   const [anchor, setAnchor] = useState<Anchor | null>(null);
   const [tip, setTip] = useState<Anchor | null>(null);
@@ -170,7 +170,7 @@ export function AccountPillButton({ host, agentId, title, icon, label, Menu }: A
             }}
           >
             <ScrollView style={{ maxHeight }} contentContainerStyle={{ padding: POPOVER.padding, gap: POPOVER.gap }}>
-              <Menu {...host} context="agent" workspaceId="" agentId={agentId} close={close} />
+              <Menu {...host} close={close} />
             </ScrollView>
           </View>
         </>

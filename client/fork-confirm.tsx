@@ -1,10 +1,10 @@
-import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { canStandIn, paidStandIn } from "../shared/format";
 import { FAMILY_LABEL, onCodexApiKey, type Family } from "../shared/model";
 import { forkAgent } from "../shared/rpc";
+import type { MenuProps } from "./account-menu";
 import { describe, useStore, type ZeroSubStore } from "./store";
 import { Button, useText } from "./ui";
 
@@ -19,8 +19,8 @@ export function forkPopover(
   agentId: string,
   from: Family,
   to: Family,
-): ComponentType<PluginButtonContentProps> {
-  return function ForkPopover({ theme, close }: PluginButtonContentProps) {
+): ComponentType<MenuProps> {
+  return function ForkPopover({ theme, close }: MenuProps) {
     const toast = useToast();
     const text = useText(theme);
     const { state } = useStore(store);
@@ -93,8 +93,8 @@ export function forkPopover(
  * thinking option come from ZeroSub's settings; refusals (say, a saved model that has left the
  * host's catalog) show right here.
  */
-export function openCodeForkPopover(store: ZeroSubStore, agentId: string): ComponentType<PluginButtonContentProps> {
-  return function OpenCodeForkPopover({ theme, close }: PluginButtonContentProps) {
+export function openCodeForkPopover(store: ZeroSubStore, agentId: string): ComponentType<MenuProps> {
+  return function OpenCodeForkPopover({ theme, close }: MenuProps) {
     const toast = useToast();
     const text = useText(theme);
     const [busy, setBusy] = useState(false);

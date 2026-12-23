@@ -1,11 +1,12 @@
-import type { PluginButton, PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { ComponentType, ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountView, StateView } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { setAgentAccount } from "../shared/rpc";
 import type { MenuEntry } from "./account-menu";
 import { forgetControlsShown, setControlShown } from "./control-visibility";
-import { agentMenu, contributePills } from "./pills";
+import { agentMenu, contributePills, padded } from "./pills";
 import { resetPopover } from "./reset-confirm";
 import type { StoreSnapshot, ZeroSubStore } from "./store";
 
@@ -16,6 +17,18 @@ vi.mock("./account-menu", () => ({
 }));
 vi.mock("./reset-confirm", () => ({ resetPopover: vi.fn(() => () => null) }));
 vi.mock("./fork-confirm", () => ({ forkPopover: vi.fn(() => () => null), openCodeForkPopover: vi.fn(() => () => null) }));
+// The pill is called as a plain function: its hooks read what they're given, and its effects wait
+// for `mount` below. Paseo tells it the agent's provider through `useComposers`.
+const app = vi.hoisted(() => ({ provider: "claude" as string | null, effects: [] as (() => void | (() => void))[] }));
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
+  useMemo: <T,>(make: () => T) => make(),
+  useEffect: (effect: () => void | (() => void)) => void app.effects.push(effect),
+  useSyncExternalStore: <T,>(_subscribe: unknown, snapshot: () => T) => snapshot(),
+}));
+vi.mock("@getpaseo/plugin/client", () => ({ useComposers: () => (app.provider ? [{ agent: { provider: app.provider } }] : []) }));
+vi.mock("@getpaseo/plugin/client/ui", () => ({ ComposerPill: "ComposerPill" }));
+vi.mock("react-native", () => ({ View: "View" }));
 
 const AGENT = "agent-1";
 
@@ -95,6 +108,19 @@ function view(accounts: AccountView[], overrides: Partial<StateView> = {}, provi
   };
 }
 
+interface Pill {
+  icon: string;
+  label: string;
+  title: string;
+  onPress(): void;
+}
+
+interface PillProps {
+  agentId: string;
+  workspaceId: string;
+  openPopover(Content: unknown): void;
+}
+
 /** The pill contributor over a store and a Paseo client that only do what it uses. */
 async function harness(initial: StateView, provider = "claude", inComposer = false) {
   let snapshot: StoreSnapshot = { state: initial, error: null, updatedAt: 0 };
@@ -103,6 +129,7 @@ async function harness(initial: StateView, provider = "claude", inComposer = fal
     get current() {
       return snapshot;
     },
+    getSnapshot: () => snapshot,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -110,43 +137,53 @@ async function harness(initial: StateView, provider = "claude", inComposer = fal
     refresh: vi.fn(async () => undefined),
     rpc: vi.fn(),
   } as unknown as ZeroSubStore;
-  const registration = { update: vi.fn(), remove: vi.fn() };
-  let observer: { snapshot(page: unknown): void; update(message: unknown): void } | null = null;
+  const removed = vi.fn();
+  let Component: ComponentType<PillProps> | null = null;
   const client = {
-    addComposerPill: vi.fn((_: { button: PluginButton }) => registration),
+    addComposerPillItem: vi.fn((item: { id: string; title: string; Component: ComponentType<PillProps> }) => {
+      Component = item.Component;
+      return removed;
+    }),
     openSurface: vi.fn(),
-    paseo: {
-      agents: {
-        list: vi.fn(async () => ({ subscription: { subscribe: (next: typeof observer) => void (observer = next) } })),
-      },
-    },
   };
+  const openPopover = vi.fn();
   const stop = contributePills(client as unknown as PluginClientContext, store, inComposer);
-  await vi.advanceTimersByTimeAsync(0);
-  observer!.snapshot({ entries: [{ agent: { id: AGENT, workspaceId: "ws-1", provider } }], pageInfo: { hasMore: false, nextCursor: null } });
+  /** The pill as Paseo shows it in `agentId`'s composer now, or null. */
+  const render = (agentId = AGENT): ReactElement<Pill> | null => {
+    app.provider = provider;
+    return (Component as unknown as (props: PillProps) => ReactElement<Pill> | null)({ agentId, workspaceId: "ws-1", openPopover });
+  };
   return {
     store,
     client,
-    registration,
+    removed,
     stop,
+    render,
     publish(state: StateView) {
       snapshot = { state, error: null, updatedAt: 0 };
       for (const listener of [...listeners]) listener();
     },
-    /** Paseo reporting a change to an agent, maybe one the pill hasn't seen. */
-    agentChanged(id: string) {
-      observer!.update({ type: "agent_update", payload: { kind: "upsert", agent: { id, workspaceId: "ws-1", provider } } });
+    /** `agentId`'s pill coming on screen: its effects run. Returns its unmounting. */
+    mount(agentId: string) {
+      app.effects.length = 0;
+      render(agentId);
+      const cleanups = app.effects.map((effect) => effect());
+      return () => {
+        for (const cleanup of cleanups) cleanup?.();
+      };
     },
-    /** The menu as it reads now. */
+    /** The menu the pill opens, as it reads now. */
     items(): readonly MenuEntry[] {
-      const behavior = client.addComposerPill.mock.calls.at(-1)?.[0].button.behavior;
-      if (behavior?.kind !== "popover" || !snapshot.state) return [];
-      return (behavior.Content as unknown as { entriesOf(state: StateView): readonly MenuEntry[] }).entriesOf(snapshot.state);
+      const pill = render();
+      if (!pill || !snapshot.state) return [];
+      pill.props.onPress();
+      const Padded = openPopover.mock.calls.at(-1)?.[0] as (props: { layout: { compact: boolean } }) => ReactElement<{ children: ReactElement }>;
+      const Menu = Padded({ layout: { compact: false } }).props.children.type as unknown as { entriesOf(state: StateView): readonly MenuEntry[] };
+      return Menu.entriesOf(snapshot.state);
     },
-    /** The pill as Paseo shows it now. */
-    face(): Partial<PluginButton> {
-      const added = client.addComposerPill.mock.calls.at(-1)?.[0].button;
-      return Object.assign({}, added, ...registration.update.mock.calls.map(([patch]) => patch as Partial<PluginButton>));
+    /** The pill's label, tooltip and icon as Paseo shows them now. */
+    face(): Partial<Pill> {
+      return render()?.props ?? {};
     },
   };
 }
@@ -173,7 +210,25 @@ describe("account pills", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("hands Paseo its menu once, which reads the accounts as they are each time it shows", async () => {
+  it("adds one pill item, which Paseo shows in each agent's composer, and removes it on stop", async () => {
+    const pill = await harness(view([account("work", { isDefault: true }), account("home")]));
+    expect(pill.client.addComposerPillItem).toHaveBeenCalledTimes(1);
+    expect(pill.client.addComposerPillItem.mock.calls[0]?.[0]).toMatchObject({ id: "account", title: "Account" });
+    expect(pill.render()?.type).toBe("ComposerPill");
+    pill.stop();
+    expect(pill.removed).toHaveBeenCalledTimes(1);
+  });
+
+  it("pads its popover itself, as Paseo's popovers are padded: 12 off a phone, 16 on one", () => {
+    const Menu = () => null;
+    const Padded = padded(Menu) as unknown as (props: { layout: { compact: boolean } }) => ReactElement<{ style: Record<string, unknown>; children: ReactElement }>;
+    const wide = Padded({ layout: { compact: false } });
+    expect(wide.props.style).toEqual({ padding: 12, minWidth: 280, maxWidth: 420 });
+    expect(wide.props.children.type).toBe(Menu);
+    expect(Padded({ layout: { compact: true } }).props.style).toEqual({ padding: 16 });
+  });
+
+  it("opens a menu that reads the accounts as they are each time it shows", async () => {
     const work = account("work", { isDefault: true, usage: used(20) });
     const home = account("home", { usage: used(31) });
     const pill = await harness(view([work, home]));
@@ -186,9 +241,7 @@ describe("account pills", () => {
       ["work", "5h 24%"],
       ["home", "5h 38%"],
     ]);
-    // Only the pill's own text is updated: a new menu would close the one open.
-    expect(pill.registration.update).toHaveBeenCalledTimes(1);
-    expect(pill.registration.update).toHaveBeenLastCalledWith({ label: "5h 24", title: "Claude account: work\n5h 24%", icon: "CircleUserRound" });
+    expect(pill.face()).toMatchObject({ label: "5h 24", title: "Claude account: work\n5h 24%", icon: "CircleUserRound" });
   });
 
   it("names the provider first in the tooltip, so a Claude and a ChatGPT account of the same name don't look alike", async () => {
@@ -329,42 +382,38 @@ describe("account pills", () => {
     expect(rows(pill.items())).toContainEqual(["home", "5h 0%"]);
   });
 
-  it("looks up a new agent's account at once, and again once the daemon's list of agents is renewed", async () => {
+  it("looks up a new agent's account as its pill first shows, and again once the daemon's list of agents is renewed", async () => {
     const pill = await harness(view([account("work", { isDefault: true }), account("home")]));
     vi.mocked(pill.store.refresh).mockClear();
-    pill.agentChanged("agent-2");
-    pill.agentChanged("agent-3");
+    pill.mount("agent-2");
+    pill.mount("agent-3");
     expect(pill.store.refresh).toHaveBeenCalledTimes(2);
     expect(pill.store.refresh).toHaveBeenCalledWith({ fresh: true });
     await vi.advanceTimersByTimeAsync(3_500);
-    expect(pill.store.refresh).toHaveBeenCalledTimes(3);
-    // An agent it already knows needs no lookup.
-    pill.agentChanged("agent-2");
-    await vi.advanceTimersByTimeAsync(3_500);
-    expect(pill.store.refresh).toHaveBeenCalledTimes(3);
-
-    pill.agentChanged("agent-4");
-    pill.stop();
+    expect(pill.store.refresh).toHaveBeenCalledTimes(4);
+    // An agent it already knows, or has looked up already, needs no lookup.
+    pill.mount(AGENT);
+    pill.mount("agent-2");
     await vi.advanceTimersByTimeAsync(3_500);
     expect(pill.store.refresh).toHaveBeenCalledTimes(4);
+
+    const unmount = pill.mount("agent-4");
+    unmount();
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(pill.store.refresh).toHaveBeenCalledTimes(5);
   });
 
-  it("updates the pill's own text in place, and only when it says something new", async () => {
+  it("shows the account the agent lands on, with the check mark moved in the menu", async () => {
     const work = account("work", { isDefault: true });
     const home = account("home");
     const pill = await harness(view([work, home]));
-    pill.publish(view([work, home]));
-    expect(pill.registration.update).not.toHaveBeenCalled();
     const moving = view([work, home]);
     moving.agents = [{ ...moving.agents[0]!, accountId: "home", pinned: true, pendingAccountId: "work", waiting: "turn" }];
     pill.publish(moving);
     const landed = view([work, home]);
     landed.agents = [{ ...moving.agents[0]!, pendingAccountId: null, waiting: null }];
     pill.publish(landed);
-    expect(pill.registration.update).toHaveBeenCalledTimes(2);
-    const patch = pill.registration.update.mock.calls.at(-1)?.[0] as Partial<PluginButton>;
-    expect(patch).toEqual({ label: "home", title: "Claude account: home", icon: "CircleUserRound" });
-    // The check mark has moved in the menu all the same.
+    expect(pill.face()).toMatchObject({ label: "home", title: "Claude account: home", icon: "CircleUserRound" });
     expect(pill.items().find((item) => item.id === "account-1")).toMatchObject({ icon: "CircleCheck", disabled: true });
   });
 
@@ -399,7 +448,7 @@ describe("account pills", () => {
     const api = account("api", { auth: "api", isDefault: true });
     // The server never forks onto an API account, so there's nothing to offer, and one account needs no pill.
     const apiOnly = await harness(view([chatgpt, api], {}, "codex"), "codex");
-    expect(apiOnly.client.addComposerPill).not.toHaveBeenCalled();
+    expect(apiOnly.render()).toBeNull();
     apiOnly.stop();
     const pill = await harness(view([chatgpt, api, account("max")], {}, "codex"), "codex");
     expect(pill.items().map((item) => item.id)).toContain("fork-other");
@@ -460,7 +509,7 @@ async function buttons(options: { inComposer: boolean; keep?: boolean; agentMeta
   const agents = options.route === null ? [] : state.agents.map((route) => ({ ...route, ...options.route }));
   const pill = await harness({ ...state, agents }, "claude", options.inComposer);
   pill.stop();
-  return { count: pill.client.addComposerPill.mock.calls.length, ids: pill.items().map((entry) => entry.id) };
+  return { shown: pill.render() !== null, ids: pill.items().map((entry) => entry.id) };
 }
 
 describe("the account button, where the composer has the Account control", () => {
@@ -471,65 +520,65 @@ describe("the account button, where the composer has the Account control", () =>
   });
 
   it("steps back for a running agent, also one the daemon hasn't listed yet", async () => {
-    expect((await buttons({ inComposer: true, agentMetadata: true, route: { inComposer: true } })).count).toBe(0);
-    expect((await buttons({ inComposer: true, agentMetadata: true, route: null })).count).toBe(0);
+    expect((await buttons({ inComposer: true, agentMetadata: true, route: { inComposer: true } })).shown).toBe(false);
+    expect((await buttons({ inComposer: true, agentMetadata: true, route: null })).shown).toBe(false);
   });
 
   it("stays without the control: an older app, or a Paseo that keeps no agent metadata", async () => {
-    expect((await buttons({ inComposer: false, agentMetadata: true, route: { inComposer: true } })).count).toBe(1);
-    expect((await buttons({ inComposer: true, agentMetadata: false })).count).toBe(1);
-    expect((await buttons({ inComposer: true })).count).toBe(1);
+    expect((await buttons({ inComposer: false, agentMetadata: true, route: { inComposer: true } })).shown).toBe(true);
+    expect((await buttons({ inComposer: true, agentMetadata: false })).shown).toBe(true);
+    expect((await buttons({ inComposer: true })).shown).toBe(true);
   });
 
   it("stands in for an agent the control can't show for", async () => {
-    expect((await buttons({ inComposer: true, agentMetadata: true, route: { inComposer: false } })).count).toBe(1);
+    expect((await buttons({ inComposer: true, agentMetadata: true, route: { inComposer: false } })).shown).toBe(true);
   });
 
   it("still offers the way out of a limit, which the control can't", async () => {
     const resets = { available: 1, usableNow: true, expiresAt: null };
     const usage = { fetchedAt: "2026-11-09T12:00:00Z", windows: [], error: null, cached: false, resets, credits: null } as unknown as AccountView["usage"];
     const stuck = await buttons({ inComposer: true, agentMetadata: true, route: { inComposer: true }, work: { status: "limited", usage } });
-    expect(stuck.count).toBe(1);
+    expect(stuck.shown).toBe(true);
     expect(stuck.ids).toContain("use-reset");
     // At its limit with nothing to offer, the control says so and the button has nothing to add.
-    expect((await buttons({ inComposer: true, agentMetadata: true, route: { inComposer: true }, work: { status: "limited" } })).count).toBe(0);
+    expect((await buttons({ inComposer: true, agentMetadata: true, route: { inComposer: true }, work: { status: "limited" } })).shown).toBe(false);
   });
 
   it("stays for a Claude agent on a host with OpenCode, to keep Continue on OpenCode within reach", async () => {
     // The entry opens a confirmation, which the control can't, so it lives on the button alone.
     const kept = await buttons({ inComposer: true, agentMetadata: true, route: { inComposer: true }, openCodeAvailable: true });
-    expect(kept.count).toBe(1);
+    expect(kept.shown).toBe(true);
     expect(kept.ids).toContain("fork-opencode");
     // Also for an agent the daemon hasn't listed yet.
-    expect((await buttons({ inComposer: true, agentMetadata: true, route: null, openCodeAvailable: true })).count).toBe(1);
+    expect((await buttons({ inComposer: true, agentMetadata: true, route: null, openCodeAvailable: true })).shown).toBe(true);
   });
 
   // The control shows only the account's name, and on a phone it sits in a sheet.
   // With keepComposerPill on, the button steps back only while the control is on screen.
   it("stays for a running agent while keepComposerPill is on and its control isn't on screen", async () => {
-    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: { inComposer: true } })).count).toBe(1);
-    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: null })).count).toBe(1);
-    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: { inComposer: true }, work: { status: "limited" } })).count).toBe(1);
+    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: { inComposer: true } })).shown).toBe(true);
+    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: null })).shown).toBe(true);
+    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: { inComposer: true }, work: { status: "limited" } })).shown).toBe(true);
   });
 
   it("steps back while the control is on screen, and comes back when it goes off", async () => {
     const state = view([account("work", { isDefault: true }), account("home")], { autoSwitch: true, agentMetadata: true, keepComposerPill: true });
     const pill = await harness(state, "claude", true);
-    expect(pill.client.addComposerPill).toHaveBeenCalledTimes(1);
+    expect(pill.render()).not.toBeNull();
     // The toolbar's control and a split pane's: the agent counts as shown while either is.
     const toolbar = {};
     const pane = {};
     setControlShown(AGENT, toolbar, true);
     setControlShown(AGENT, pane, true);
-    expect(pill.registration.remove).toHaveBeenCalledTimes(1);
+    expect(pill.render()).toBeNull();
     setControlShown(AGENT, toolbar, false);
-    expect(pill.client.addComposerPill).toHaveBeenCalledTimes(1);
+    expect(pill.render()).toBeNull();
     // The window narrows and Paseo moves the control into the composer's sheet.
     setControlShown(AGENT, pane, false);
-    expect(pill.client.addComposerPill).toHaveBeenCalledTimes(2);
+    expect(pill.render()).not.toBeNull();
     // With the preference off it steps back as before, on screen or not.
     pill.publish({ ...state, keepComposerPill: false });
-    expect(pill.registration.remove).toHaveBeenCalledTimes(2);
+    expect(pill.render()).toBeNull();
     pill.stop();
   });
 
@@ -537,8 +586,8 @@ describe("the account button, where the composer has the Account control", () =>
     const resets = { available: 1, usableNow: true, expiresAt: null };
     const usage = { fetchedAt: "2026-11-09T12:00:00Z", windows: [], error: null, cached: false, resets, credits: null } as unknown as AccountView["usage"];
     setControlShown(AGENT, {}, true);
-    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: { inComposer: true }, work: { status: "limited", usage } })).count).toBe(1);
-    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: { inComposer: true } })).count).toBe(0);
+    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: { inComposer: true }, work: { status: "limited", usage } })).shown).toBe(true);
+    expect((await buttons({ inComposer: true, keep: true, agentMetadata: true, route: { inComposer: true } })).shown).toBe(false);
   });
 
   it("keeps the pill unless the preference was turned off", () => {
@@ -662,13 +711,13 @@ describe("the OpenCode entry", () => {
 
   it("hides the pill from a single ready Claude account when OpenCode is unavailable", async () => {
     const pill = await harness(view([account("solo", { isDefault: true })]));
-    expect(pill.client.addComposerPill).not.toHaveBeenCalled();
+    expect(pill.render()).toBeNull();
     pill.stop();
   });
 
   it("still hides the pill from a single ready Codex account", async () => {
     const pill = await harness(view([account("solo", { family: "codex", isDefault: true })], openCode, "codex"), "codex");
-    expect(pill.client.addComposerPill).not.toHaveBeenCalled();
+    expect(pill.render()).toBeNull();
     pill.stop();
   });
 });
