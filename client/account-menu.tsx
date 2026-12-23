@@ -1,9 +1,12 @@
-import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
 import { useEffect, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { StateView } from "../shared/model";
 import { describe, useStore, VISIBLE_POLL_MS, type ZeroSubStore } from "./store";
+
+/** What the menu and the confirmations it opens read: the pill's popover and the Account control's menu both give it. */
+export type MenuProps = PluginHostProps & { close(): void };
 
 /** One entry of an agent's account menu, as `contributePills` builds it. */
 export type MenuEntry =
@@ -18,7 +21,7 @@ export type MenuEntry =
       disabled?: boolean;
       behavior:
         | { kind: "action"; onPress(): void | Promise<void> }
-        | { kind: "popover"; Content: ComponentType<PluginButtonContentProps> };
+        | { kind: "popover"; Content: ComponentType<MenuProps> };
     };
 
 /**
@@ -30,15 +33,15 @@ export type MenuEntry =
 export function accountMenu(
   store: ZeroSubStore,
   entriesOf: (state: StateView) => readonly MenuEntry[],
-): ComponentType<PluginButtonContentProps> {
-  return function AccountMenu(props: PluginButtonContentProps) {
+): ComponentType<MenuProps> {
+  return function AccountMenu(props: MenuProps) {
     const { theme, close } = props;
     const colors = theme.colors;
     const toast = useToast();
     const { state } = useStore(store);
     useEffect(() => store.watch(VISIBLE_POLL_MS), []);
     // The confirmation open in the menu's place: kept as it opened, so it keeps what's typed or under way.
-    const [page, setPage] = useState<ComponentType<PluginButtonContentProps> | null>(null);
+    const [page, setPage] = useState<ComponentType<MenuProps> | null>(null);
     if (page) {
       const Page = page;
       return <Page {...props} />;

@@ -1,4 +1,8 @@
-import type { PluginButton, PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginHostProps } from "@getpaseo/plugin/client";
+import * as paseoClient from "@getpaseo/plugin/client";
+import * as paseoUi from "@getpaseo/plugin/client/ui";
+import { useEffect, useMemo, useSyncExternalStore, type ComponentType } from "react";
+import { View } from "react-native";
 import {
   accountTitle,
   canStandIn,
@@ -19,22 +23,46 @@ import {
 } from "../shared/format";
 import { FAMILY_LABEL, HAND_OFF, OTHER_FAMILY, type AccountView, type Family, type StateView } from "../shared/model";
 import { setAgentAccount } from "../shared/rpc";
-import { accountMenu, type MenuEntry } from "./account-menu";
+import { accountMenu, type MenuEntry, type MenuProps } from "./account-menu";
 import { forkPopover, openCodeForkPopover } from "./fork-confirm";
 import { resetPopover } from "./reset-confirm";
-import { stoppedWaiting, type ZeroSubStore } from "./store";
+import { stoppedWaiting, useStore, type ZeroSubStore } from "./store";
 import { controlShown, subscribeControlShown } from "./control-visibility";
 
-/** The most agents Paseo returns per page. */
-const PAGE_SIZE = 200;
-const MAX_PAGES = 10;
+/**
+ * The pill's popover pads nothing itself: the menu and the confirmations it opens pad their root as
+ * Paseo's popovers do, and keep the width of the Account control's menu off a phone.
+ */
+const POPOVER = { padding: 12, compactPadding: 16, minWidth: 280, maxWidth: 420 };
 
 /** A little longer than the daemon keeps its list of agents (`AGENT_LIST_MS` in server/service.ts). */
 const AGENT_LIST_SETTLE_MS = 3_500;
 
+/**
+ * Paseo 0.20's composer pill items, as far as the account pill uses them. The plugin SDK this
+ * builds against (0.9.1) doesn't list them.
+ */
+interface PillItemProps extends PluginHostProps {
+  agentId: string;
+  /** Anchored to this pill on wide layouts; a bottom sheet on compact layouts. */
+  openPopover(Content: ComponentType<MenuProps>): void;
+}
+
+interface PillItems {
+  addComposerPillItem(item: { id: string; title: string; Component: ComponentType<PillItemProps> }): () => void;
+}
+
+interface ComposerPillProps {
+  icon: string;
+  label: string;
+  title?: string;
+  onPress(): void;
+}
+
+type UseComposers = (selector: { agentId: string }) => readonly { agent: { provider: string | null } }[];
+
 interface TrackedAgent {
   id: string;
-  workspaceId: string;
   provider: string;
 }
 
@@ -64,164 +92,96 @@ interface Move {
 type MoveStarted = (move: Move, answer: Promise<unknown>) => void;
 
 /**
- * One composer pill per Claude/Codex agent showing the account it runs on. Tapping it opens a menu
- * of that provider's accounts. Pills only appear once a provider has more than one account, so a
- * single-account setup looks exactly like stock Paseo. With `inComposer`, the Account control in
- * the composer shows the account instead, and a pill appears only to offer a way out of a limit.
- * While `keepComposerPill` is on (the default): the pill steps back only while the control
- * is on screen, and shows where it isn't (a composer too narrow for it, which Paseo then moves to the
- * composer's sheet, as on a phone), so the account shows once either way.
+ * A composer pill for each Claude/Codex agent on screen, showing the account it runs on. Tapping it
+ * opens a menu of that provider's accounts, anchored to that pill. Pills only appear once a provider
+ * has more than one account, so a single-account setup looks exactly like stock Paseo. With
+ * `inComposer`, the Account control in the composer shows the account instead, and a pill appears
+ * only to offer a way out of a limit. While `keepComposerPill` is on (the default): the pill steps
+ * back only while the control is on screen, and shows where it isn't (a composer too narrow for it,
+ * which Paseo then moves to the composer's sheet, as on a phone), so the account shows once either way.
  */
 export function contributePills(client: PluginClientContext, store: ZeroSubStore, inComposer = false): () => void {
-  const agents = new Map<string, TrackedAgent>();
-  /**
-   * `face` is the pill's label, tooltip and icon, which Paseo updates in place. The menu reads the
-   * store itself (see `accountMenu`), so Paseo gets it once: a new one would close it.
-   */
-  const pills = new Map<string, { registration: PluginButtonRegistration; face: string }>();
+  const { ComposerPill } = paseoUi as unknown as { ComposerPill: ComponentType<ComposerPillProps> };
   /** Moves asked for from a menu and not answered yet, by agent. */
   const moves = new Map<string, Move>();
-  const lifetime = new AbortController();
-  let stopped = false;
-  let lookAgain: ReturnType<typeof setTimeout> | null = null;
+  /** Agents whose account has been looked up as their pill first mounted. */
+  const lookedUp = new Set<string>();
+  const movesChanged = new Set<() => void>();
+  const subscribeMoves = (listener: () => void) => {
+    movesChanged.add(listener);
+    return () => void movesChanged.delete(listener);
+  };
+  const setMove = (agentId: string, move: Move | null) => {
+    if (move) moves.set(agentId, move);
+    else moves.delete(agentId);
+    for (const listener of [...movesChanged]) listener();
+  };
 
   const moveStarted =
     (agentId: string): MoveStarted =>
     (move, answer) => {
-      moves.set(agentId, move);
-      sync();
+      setMove(agentId, move);
       // Until the state after it is in, so the pill doesn't show the old account again for a moment.
       void answer
         .catch(() => undefined)
         .then(() => store.refresh())
         .finally(() => {
-          if (moves.get(agentId) === move) moves.delete(agentId);
-          sync();
+          if (moves.get(agentId) === move) setMove(agentId, null);
         });
     };
 
-  function sync(): void {
-    if (stopped) return;
-    const state = store.current.state;
-    for (const [agentId, pill] of pills) {
-      if (!agents.has(agentId)) {
-        pill.registration.remove();
-        pills.delete(agentId);
-      }
-    }
-    for (const agent of agents.values()) {
-      const standing = state ? standingOf(state, agent, inComposer) : null;
-      const existing = pills.get(agent.id);
-      if (!state || !standing) {
-        existing?.registration.remove();
-        pills.delete(agent.id);
-        continue;
-      }
-      const face = faceFor(state, standing, moves.get(agent.id) ?? null);
-      const key = JSON.stringify([face.label, face.title, face.icon]);
-      if (existing) {
-        if (existing.face !== key) {
-          // No behavior, so Paseo leaves an open menu open.
-          existing.registration.update(face);
-          existing.face = key;
-        }
-        continue;
-      }
-      try {
-        const registration = client.addComposerPill({
-          id: "account",
-          workspaceId: agent.workspaceId,
-          agentId: agent.id,
-          button: { ...face, behavior: { kind: "popover", Content: pillMenu(client, store, agent, moveStarted(agent.id), inComposer) } },
-        });
-        pills.set(agent.id, { registration, face: key });
-      } catch (error) {
-        console.warn("[ZeroSub] could not add account pill", error);
-      }
-    }
+  function AccountPill({ agentId, openPopover }: PillItemProps) {
+    const { useComposers } = paseoClient as unknown as { useComposers: UseComposers };
+    const provider = useComposers({ agentId })[0]?.agent.provider ?? null;
+    const { state } = useStore(store);
+    const moving = useSyncExternalStore(subscribeMoves, () => moves.get(agentId) ?? null);
+    // A control coming on screen or going off it decides whether this agent gets the pill.
+    useSyncExternalStore(subscribeControlShown, () => controlShown(agentId));
+    // The menu is handed to Paseo as it opens and reads the store itself (see `accountMenu`).
+    const Menu = useMemo(
+      () => (provider ? padded(pillMenu(client, store, { id: agentId, provider }, moveStarted(agentId), inComposer)) : null),
+      [agentId, provider],
+    );
+    const routed = Boolean(provider && state?.providers[provider]);
+    const known = Boolean(state?.agents.some((entry) => entry.agentId === agentId));
+    useEffect(() => {
+      if (!routed || known || lookedUp.has(agentId)) return;
+      lookedUp.add(agentId);
+      // A new agent may have been routed by the daemon a moment ago; fetch its account. The daemon's
+      // list of agents can be a few seconds old, so look again once it's renewed.
+      void store.refresh({ fresh: true });
+      const again = setTimeout(() => void store.refresh({ fresh: true }), AGENT_LIST_SETTLE_MS);
+      return () => clearTimeout(again);
+    }, [agentId, routed]);
+    const standing = state && provider ? standingOf(state, { id: agentId, provider }, inComposer) : null;
+    if (!state || !standing || !Menu) return null;
+    const face = faceFor(state, standing, moving);
+    return <ComposerPill icon={face.icon} label={face.label} title={face.title} onPress={() => openPopover(Menu)} />;
   }
 
-  const unsubscribeStore = store.subscribe(sync);
-  // A control coming on screen or going off it changes which agents get the button.
-  const unsubscribeControls = subscribeControlShown(sync);
-
-  const track = (agent: { id: string; workspaceId?: string | null; provider: string }) => {
-    if (!agent.workspaceId) return;
-    agents.set(agent.id, { id: agent.id, workspaceId: agent.workspaceId, provider: agent.provider });
-  };
-
-  // The subscription covers the newest page and every later change. Older agents come from the
-  // remaining pages, so an agent that has been idle for a while still gets its pill.
-  const newestFirst = () => [{ key: "updated_at" as const, direction: "desc" as const }];
-  let snapshots = 0;
-  async function loadOlder(cursor: string | null, generation: number): Promise<void> {
-    for (let page = 1; cursor && page < MAX_PAGES; page += 1) {
-      const result = await client.paseo.agents.list({
-        signal: lifetime.signal,
-        sort: newestFirst(),
-        page: { limit: PAGE_SIZE, cursor },
-      });
-      if (stopped || generation !== snapshots) return;
-      for (const { agent } of result.entries) track(agent);
-      sync();
-      cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? null) : null;
-    }
+  try {
+    return (client as unknown as PillItems).addComposerPillItem({ id: "account", title: "Account", Component: AccountPill });
+  } catch (error) {
+    console.warn("[ZeroSub] could not add account pill", error);
+    return () => {};
   }
+}
 
-  void client.paseo.agents
-    .list({ subscribe: {}, signal: lifetime.signal, sort: newestFirst(), page: { limit: PAGE_SIZE } })
-    .then(({ subscription }) => {
-      subscription.subscribe({
-        snapshot: ({ entries, pageInfo }) => {
-          const generation = ++snapshots;
-          agents.clear();
-          for (const { agent } of entries) track(agent);
-          sync();
-          const next = pageInfo.hasMore ? (pageInfo.nextCursor ?? null) : null;
-          void loadOlder(next, generation).catch((error: unknown) => {
-            if (!stopped) console.warn("[ZeroSub] could not list older agents", error);
-          });
-        },
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          const update = message.payload;
-          if (update.kind === "remove") agents.delete(update.agentId);
-          else {
-            const known = agents.has(update.agent.id);
-            track(update.agent);
-            if (!known) {
-              // A new agent may have been routed by the daemon a moment ago; fetch its account. The
-              // daemon's list of agents can be a few seconds old, so look again once it's renewed.
-              void store.refresh({ fresh: true });
-              lookAgain ??= setTimeout(() => {
-                lookAgain = null;
-                if (!stopped) void store.refresh({ fresh: true });
-              }, AGENT_LIST_SETTLE_MS);
-            }
-          }
-          sync();
-        },
-      });
-      return undefined;
-    })
-    .catch((error: unknown) => {
-      if (!stopped) console.error("[ZeroSub] agent observation failed", error);
-    });
-
-  return () => {
-    stopped = true;
-    if (lookAgain) clearTimeout(lookAgain);
-    lifetime.abort();
-    unsubscribeStore();
-    unsubscribeControls();
-    for (const pill of pills.values()) pill.registration.remove();
-    pills.clear();
+/** `Menu` inside the padding and width the pill's popover leaves to it. */
+export function padded(Menu: ComponentType<MenuProps>): ComponentType<MenuProps> {
+  return function PaddedMenu(props: MenuProps) {
+    const { compact } = props.layout;
+    return (
+      <View style={compact ? { padding: POPOVER.compactPadding } : { padding: POPOVER.padding, minWidth: POPOVER.minWidth, maxWidth: POPOVER.maxWidth }}>
+        <Menu {...props} />
+      </View>
+    );
   };
 }
 
 /**
- * `agent`'s menu. Made here rather than in `sync`'s loop: Hermes on the phone scopes `let` and
- * `const` to the function, not the block, so a closure made in a loop sees the loop's last agent.
+ * `agent`'s menu. Made here rather than in a loop: Hermes on the phone scopes `let` and `const` to
+ * the function, not the block, so a closure made in a loop sees the loop's last agent.
  */
 function pillMenu(client: PluginClientContext, store: ZeroSubStore, agent: TrackedAgent, moveStarted: MoveStarted, inComposer: boolean) {
   return accountMenu(store, (state) => {
@@ -235,11 +195,10 @@ function pillMenu(client: PluginClientContext, store: ZeroSubStore, agent: Track
  * where the control shows instead of the button (see composer-item.tsx). The menu is whole there:
  * nothing steps back for the control it opens from.
  */
-export function agentMenu(client: PluginClientContext, store: ZeroSubStore, agent: { id: string; provider: string }) {
-  const tracked: TrackedAgent = { id: agent.id, workspaceId: "", provider: agent.provider };
+export function agentMenu(client: PluginClientContext, store: ZeroSubStore, agent: TrackedAgent) {
   // The control reads a move under way from the state, so it only needs that refreshed.
   const moveStarted: MoveStarted = (_move, answer) => void answer.catch(() => undefined).then(() => store.refresh());
-  return pillMenu(client, store, tracked, moveStarted, false);
+  return pillMenu(client, store, agent, moveStarted, false);
 }
 
 /** Where `agent` stands, or null when it gets no pill; `inComposer` as for `contributePills`. */
@@ -289,13 +248,12 @@ function standingOf(state: StateView, agent: TrackedAgent, inComposer: boolean):
  * The pill's label, tooltip and icon. The pill is 160 points wide at most: room for the usage, not
  * the account too, and the usage only without its percent signs (`5h 17 · 7d 37`; with them the
  * second window is cut off). So the tooltip has both: the provider and the account first (`Claude
- * account: work`; on a phone Paseo heads the menu with the tooltip's first line, and only that), then
- * a line a window counting down as the menu does, and the address Anthropic sees the agent's requests
- * come from now, as Claude Code's status line shows it. Paseo updates them in place as the store
- * polls. While a move is under way, from here (`moving`) or on the daemon, the pill names both
+ * account: work`), then a line a window counting down as the menu does, and the address Anthropic
+ * sees the agent's requests come from now, as Claude Code's status line shows it. The pill renders
+ * them again as the store polls. While a move is under way, from here (`moving`) or on the daemon, the pill names both
  * accounts instead. The icon is the same for every provider (see `accountTitle`).
  */
-function faceFor(state: StateView, { family, accounts, route, current }: Standing, moving: Move | null): Omit<PluginButton, "behavior"> {
+function faceFor(state: StateView, { family, accounts, route, current }: Standing, moving: Move | null): { label: string; title: string; icon: string } {
   const now = Date.now();
   const icon = current.status === "limited" ? "CircleAlert" : "CircleUserRound";
   const target = moving && (moving.accountId ?? accounts.find((account) => account.isDefault)?.id);

@@ -543,7 +543,7 @@ describe("a running agent's control, as the account button shows it", () => {
     app.compact = false;
     const element = setUp(running([main, work]), { context: "agent", metadata: named }).render()!;
     expect(element.type).toBe("AccountPillButton");
-    expect(element.props).toMatchObject({ agentId: "agent-1", label: "5h 42", icon: "CircleUserRound" });
+    expect(element.props).toMatchObject({ label: "5h 42", icon: "CircleUserRound" });
     // Its tooltip is the account button's: the account, then a line for each window
     expect((element.props.title as string).split("\n").slice(0, 2)).toEqual(["Claude account: main", "5h 42%"]);
     expect(typeof element.props.Menu).toBe("function");

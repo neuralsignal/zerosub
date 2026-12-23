@@ -1,9 +1,10 @@
-import type { PluginButtonContentProps, PluginHostProps } from "@getpaseo/plugin/client";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useCallback, useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import type { AccountView, ResetOffer } from "../shared/model";
 import { redeemReset, type RedeemResult } from "../shared/rpc";
+import type { MenuProps } from "./account-menu";
 import { describe, stoppedWaiting, useStore, type ZeroSubStore } from "./store";
 import { Button, useText } from "./ui";
 
@@ -124,8 +125,8 @@ export function resetPopover(
   store: ZeroSubStore,
   accountId: string,
   agentId: string,
-): ComponentType<PluginButtonContentProps> {
-  return function ResetPopover({ theme, close }: PluginButtonContentProps) {
+): ComponentType<MenuProps> {
+  return function ResetPopover({ theme, close }: MenuProps) {
     const toast = useToast();
     const text = useText(theme);
     const { state } = useStore(store);

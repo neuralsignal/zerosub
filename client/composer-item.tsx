@@ -249,7 +249,7 @@ export function contributeComposerItem(client: PluginClientContext, store: ZeroS
     if (face && Menu && host.layout.platform === "web" && !host.layout.compact && !inSheet) {
       return (
         <View ref={ref} collapsable={false} onLayout={onLayout}>
-          <AccountPillButton host={host} agentId={agentId} title={face.tooltip} icon={face.icon} label={face.value.label} Menu={Menu} />
+          <AccountPillButton host={host} title={face.tooltip} icon={face.icon} label={face.value.label} Menu={Menu} />
         </View>
       );
     }
